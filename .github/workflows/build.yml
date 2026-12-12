@@ -1,0 +1,427 @@
+name: Build and release CruDoc
+
+# Builds CruDoc from the PRIVATE source repo and publishes the release here,
+# in this public repo, where the apps look for updates
+# (CruDoc/lib/core/update/sources/github_release_source.dart).
+#
+# Why here: GitHub Actions minutes are free for public repos. The source repo
+# is private, and a release there costs ~50 billed minutes (Windows counts
+# double), which would use up the free private allowance in a few days.
+#
+# Started by the source repo: every push to its main (its release.yml sends a
+# "crudoc-release" event here with the commit), a v1.2.3 tag pushed there,
+# or Actions > Release > Run workflow there. You can also run this one by
+# hand: Actions > Build and release CruDoc > Run workflow.
+#
+# The source code never lands in this repo: each job checks it out on the
+# runner with SOURCE_REPO_TOKEN and the runner is thrown away afterwards.
+# Logs here are public; secrets are masked in them.
+#
+# Secrets this repo needs (set once):
+#   SOURCE_REPO_TOKEN  fine-grained token, Contents read/write on
+#                      CruciaTos/Svayatta-CruDoc (read to build, write to
+#                      tag the released commit there)
+#   and the build secrets, set with:
+#     ./tool/setup_release_secrets.ps1 -Repo CruciaTos/crudoc-releases
+#   (GOOGLE_SERVICES_JSON_BASE64, FIREBASE_OPTIONS_DART_BASE64,
+#    GOOGLE_DESKTOP_OAUTH_JSON_BASE64, ANDROID_KEYSTORE_BASE64,
+#    ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD,
+#    optional GOOGLE_MAPS_API_KEY)
+
+on:
+  repository_dispatch:
+    types: [crudoc-release]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Source commit or branch to build (blank: main)'
+        required: false
+        type: string
+      version:
+        description: 'Version to release, e.g. 1.0.1 (blank: the next patch number, worked out automatically)'
+        required: false
+        type: string
+      notes:
+        description: 'What is new, shown in the update pop-up (blank: written from the commits)'
+        required: false
+        type: string
+      force_update:
+        description: 'Critical fix: the pop-up cannot be dismissed'
+        required: false
+        type: boolean
+        default: false
+      min_supported_version:
+        description: 'Oldest version still allowed to run'
+        required: false
+        type: string
+        default: '0.0.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: '3.47.8'
+  SOURCE_REPO: CruciaTos/Svayatta-CruDoc
+  # One place to read the request from, whichever way the run was started.
+  REQ_SHA: ${{ github.event.client_payload.sha || inputs.sha || 'main' }}
+  REQ_VERSION: ${{ github.event.client_payload.version || inputs.version }}
+  REQ_NOTES: ${{ github.event.client_payload.notes || inputs.notes }}
+  REQ_FORCE: ${{ github.event.client_payload.force_update || inputs.force_update }}
+  REQ_MIN_VERSION: ${{ github.event.client_payload.min_supported_version || inputs.min_supported_version }}
+
+jobs:
+  prepare:
+    name: Work out the version
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.v.outputs.sha }}
+      skip: ${{ steps.v.outputs.skip }}
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      notes: ${{ steps.v.outputs.notes }}
+    steps:
+      - name: Check the source token
+        env:
+          SOURCE_REPO_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          if [ -z "$SOURCE_REPO_TOKEN" ]; then
+            echo "::error::Secret SOURCE_REPO_TOKEN is not set (fine-grained token with Contents: read/write on $SOURCE_REPO)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.REQ_SHA }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          fetch-depth: 0
+
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --tags --force
+          semver_tags() { git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname; }
+          sha="$(git rev-parse HEAD)"
+          raw="$REQ_VERSION"
+
+          if [ -n "$raw" ]; then
+            version="${raw#v}"
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::'$raw' is not a version like 1.2.3 or v1.2.3"
+              exit 1
+            fi
+            last="$(semver_tags | grep -vx "v$version" | head -1 || true)"
+          else
+            last="$(semver_tags | head -1 || true)"
+            if [ -z "$last" ]; then
+              version="1.0.0"
+            else
+              IFS=. read -r major minor patch <<< "${last#v}"
+              msgs="$(git log "$last..HEAD" --pretty=%B)"
+              if grep -qiE '#major' <<< "$msgs"; then
+                major=$((major + 1)); minor=0; patch=0
+              elif grep -qiE '#minor' <<< "$msgs"; then
+                minor=$((minor + 1)); patch=0
+              else
+                patch=$((patch + 1))
+              fi
+              version="$major.$minor.$patch"
+            fi
+            while git rev-parse -q --verify "refs/tags/v$version" > /dev/null; do
+              IFS=. read -r major minor patch <<< "$version"
+              version="$major.$minor.$((patch + 1))"
+            done
+          fi
+
+          if [ -n "$last" ]; then range="$last..HEAD"; else range="HEAD"; fi
+          notes="$(git log "$range" --no-merges --pretty='- %s' | grep -v '\[skip release\]' | head -30 || true)"
+
+          # A tag pushed to the source repo also starts a run there, and so
+          # does the tag this workflow itself puts on the released commit.
+          # If that version is already released here, there is nothing to do.
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "v$version is already released here; nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Releasing $version from $sha (previous: ${last:-none})"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "notes<<NOTES_EOF"
+            echo "$notes"
+            echo "NOTES_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  check:
+    name: Analyze
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: CruDoc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Write build config
+        env:
+          FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+        run: |
+          if [ -z "$FIREBASE_OPTIONS_DART_BASE64" ]; then
+            echo "::error::Secret FIREBASE_OPTIONS_DART_BASE64 is not set. Run CruDoc/tool/setup_release_secrets.ps1 -Repo CruciaTos/crudoc-releases"
+            exit 1
+          fi
+          echo "$FIREBASE_OPTIONS_DART_BASE64" | tr -d '[:space:]' | base64 -d > lib/firebase_options.dart
+
+      - run: flutter pub get
+
+      - run: flutter analyze --no-fatal-infos --no-fatal-warnings lib
+
+  windows:
+    name: Windows installer
+    needs: [prepare, check]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: CruDoc
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Write build config
+        env:
+          FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+          GOOGLE_DESKTOP_OAUTH_JSON_BASE64: ${{ secrets.GOOGLE_DESKTOP_OAUTH_JSON_BASE64 }}
+        run: |
+          foreach ($n in 'FIREBASE_OPTIONS_DART_BASE64','GOOGLE_DESKTOP_OAUTH_JSON_BASE64') {
+            if (-not (Get-Item "env:$n" -ErrorAction SilentlyContinue).Value) {
+              throw "Secret $n is not set. Run CruDoc/tool/setup_release_secrets.ps1 -Repo CruciaTos/crudoc-releases"
+            }
+          }
+          [IO.File]::WriteAllBytes('lib/firebase_options.dart', [Convert]::FromBase64String($env:FIREBASE_OPTIONS_DART_BASE64))
+          [IO.File]::WriteAllBytes('google_desktop_oauth.json', [Convert]::FromBase64String($env:GOOGLE_DESKTOP_OAUTH_JSON_BASE64))
+
+      - run: flutter pub get
+
+      - name: Build Windows app
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          MAPS_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+        run: >
+          flutter build windows --release
+          --build-name=$env:VERSION --build-number=$env:RUN_NUMBER
+          --dart-define-from-file=google_desktop_oauth.json
+          --dart-define=GOOGLE_MAPS_API_KEY=$env:MAPS_KEY
+
+      - name: Build installer
+        run: |
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$env:VERSION" ..\installer\CruDoc.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: installer/output/CruDoc-windows-${{ env.VERSION }}.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  android:
+    name: Android APK
+    needs: [prepare, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: CruDoc
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Free disk space
+        working-directory: .
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      # The keystore must be the same every release, or phones refuse to
+      # update the app.
+      - name: Write build config and signing key
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          FIREBASE_OPTIONS_DART_BASE64: ${{ secrets.FIREBASE_OPTIONS_DART_BASE64 }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for n in GOOGLE_SERVICES_JSON_BASE64 FIREBASE_OPTIONS_DART_BASE64 ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!n}" ]; then
+              echo "::error::Secret $n is not set. Run CruDoc/tool/setup_release_secrets.ps1 -Repo CruciaTos/crudoc-releases"
+              exit 1
+            fi
+          done
+          echo "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '[:space:]' | base64 -d > android/app/google-services.json
+          echo "$FIREBASE_OPTIONS_DART_BASE64" | tr -d '[:space:]' | base64 -d > lib/firebase_options.dart
+          echo "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > android/app/release.keystore
+          {
+            echo "storeFile=app/release.keystore"
+            echo "storePassword=$ANDROID_KEYSTORE_PASSWORD"
+            echo "keyAlias=$ANDROID_KEY_ALIAS"
+            echo "keyPassword=$ANDROID_KEY_PASSWORD"
+          } > android/key.properties
+
+      - run: flutter pub get
+
+      # Public-repo Linux runners have 16 GB RAM, but keep the CI-only Gradle
+      # limits and swap so a heavy build can't get the runner killed.
+      - name: Fit Gradle to the runner
+        working-directory: .
+        run: |
+          mkdir -p ~/.gradle
+          {
+            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+HeapDumpOnOutOfMemoryError"
+            echo "kotlin.daemon.jvmargs=-Xmx1536m"
+            echo "org.gradle.workers.max=2"
+            echo "org.gradle.vfs.watch=false"
+          } >> ~/.gradle/gradle.properties
+          sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+          free -h
+
+      - name: Build APKs
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          MAPS_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+          ORG_GRADLE_PROJECT_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+        run: >
+          flutter build apk --release --split-per-abi
+          --target-platform android-arm,android-arm64
+          --build-name="$VERSION" --build-number="$RUN_NUMBER"
+          --dart-define=GOOGLE_MAPS_API_KEY="$MAPS_KEY"
+
+      - name: Name the APKs
+        run: |
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "CruDoc-android-arm64-$VERSION.apk"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "CruDoc-android-arm-$VERSION.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: CruDoc/CruDoc-android-*-${{ env.VERSION }}.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Publish the release
+    needs: [prepare, windows, android]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      NOTES: ${{ github.event.client_payload.notes || inputs.notes || needs.prepare.outputs.notes }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write update.json
+        run: |
+          python3 - <<'EOF'
+          import hashlib, json, os
+
+          version = os.environ["VERSION"]
+
+          def entry(name):
+              path = os.path.join("dist", name)
+              with open(path, "rb") as f:
+                  digest = hashlib.sha256(f.read()).hexdigest()
+              return {"asset": name, "sha256": digest, "size": os.path.getsize(path)}
+
+          manifest = {
+              "schemaVersion": 1,
+              "version": version,
+              "minSupportedVersion": os.environ.get("REQ_MIN_VERSION") or "0.0.0",
+              "forceUpdate": str(os.environ.get("REQ_FORCE")).lower() == "true",
+              "changelog": (os.environ.get("NOTES") or "").strip(),
+              "platforms": {
+                  "windows": entry(f"CruDoc-windows-{version}.exe"),
+                  # Apps before 1.0.8 read only "android": give them 64-bit.
+                  "android": entry(f"CruDoc-android-arm64-{version}.apk"),
+                  "android-arm64": entry(f"CruDoc-android-arm64-{version}.apk"),
+                  "android-arm": entry(f"CruDoc-android-arm-{version}.apk"),
+              },
+          }
+          with open("dist/update.json", "w") as f:
+              json.dump(manifest, f, indent=2)
+          print(json.dumps(manifest, indent=2))
+          EOF
+
+      # Tag the released commit in the source repo first: the next run works
+      # out its version and notes from those tags.
+      - name: Tag the source commit
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          if gh api "repos/$SOURCE_REPO/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo "Tag $TAG already exists in the source repo"
+          else
+            gh api "repos/$SOURCE_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" > /dev/null
+            echo "Tagged $SHA as $TAG in the source repo"
+          fi
+
+      # The release the apps update from.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          args=("$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "CruDoc $VERSION")
+          if [ -n "$NOTES" ]; then args+=(--notes "$NOTES"); else args+=(--generate-notes); fi
+          gh release create "${args[@]}"
